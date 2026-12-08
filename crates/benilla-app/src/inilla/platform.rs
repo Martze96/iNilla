@@ -4,9 +4,10 @@
 
 use std::time::{Duration, Instant};
 
+use bevy::ecs::message::Message;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::*;
-use bevy::window::{PrimaryWindow, ScreenEdge};
+use bevy::window::{PrimaryWindow, ScreenEdge, WindowEvent};
 
 use inilla_core::touch::Screen;
 use inilla_platform::device::Side;
@@ -141,34 +142,64 @@ fn lock_landscape(
 fn lock_landscape() {}
 
 /// The iOS keyboard's Return arrives as the text `"\n"` with no key code; benilla's text law keys
-/// submit on `Enter`. Rewrite it before Bevy's keyboard system sees it.
-fn return_key_is_enter(mut keys: ResMut<Messages<KeyboardInput>>) {
+/// submit on `Enter`. Rewrite it before Bevy's keyboard system sees it, in both of winit's copies:
+/// the typed message and the window's stream the input records read.
+fn return_key_is_enter(
+    mut keys: ResMut<Messages<KeyboardInput>>,
+    stream: Option<ResMut<Messages<WindowEvent>>>,
+) {
     if !cfg!(target_os = "ios") {
         return;
     }
-    let needs = keys.iter_current_update_messages().any(|k| {
-        matches!(k.text.as_deref(), Some("\n") | Some("\r")) || is_newline_key(&k.logical_key)
-    });
-    if !needs {
-        return;
+    fn typed(k: &mut KeyboardInput) -> Option<&mut KeyboardInput> {
+        Some(k)
     }
-    // Messages cannot be edited in place: take this update's, drop the buffer (last frame's half
-    // has been read by every reader already) and write this update's back, rewritten.
-    let current: Vec<KeyboardInput> = keys.iter_current_update_messages().cloned().collect();
-    keys.drain().for_each(drop);
-    for mut k in current {
-        if matches!(k.text.as_deref(), Some("\n") | Some("\r")) || is_newline_key(&k.logical_key) {
-            k.key_code = KeyCode::Enter;
-            k.logical_key = Key::Enter;
-            k.text = None;
+    fn streamed(e: &mut WindowEvent) -> Option<&mut KeyboardInput> {
+        match e {
+            WindowEvent::KeyboardInput(k) => Some(k),
+            _ => None,
         }
-        keys.write(k);
+    }
+    rewrite_returns(&mut *keys, typed);
+    if let Some(mut stream) = stream {
+        rewrite_returns(&mut *stream, streamed);
     }
 }
 
+/// Rewrite this update's Return keys in `messages` as `Enter`. Messages cannot be edited in place:
+/// take this update's, drop the buffer (last frame's half has been read by every reader already)
+/// and write this update's back, rewritten.
+fn rewrite_returns<T: Message + Clone>(
+    messages: &mut Messages<T>,
+    key: fn(&mut T) -> Option<&mut KeyboardInput>,
+) {
+    let mut current: Vec<T> = messages.iter_current_update_messages().cloned().collect();
+    let mut rewritten = false;
+    for m in &mut current {
+        if let Some(k) = key(m).filter(|k| {
+            matches!(k.text.as_deref(), Some("\n") | Some("\r")) || is_newline_key(&k.logical_key)
+        }) {
+            k.key_code = KeyCode::Enter;
+            k.logical_key = Key::Enter;
+            k.text = None;
+            rewritten = true;
+        }
+    }
+    if !rewritten {
+        return;
+    }
+    messages.drain().for_each(drop);
+    for m in current {
+        messages.write(m);
+    }
+}
+
+/// The chat bar's Send and Close as Enter and Escape, typed and on the window's stream, as winit
+/// hands a key over: the input records, which the edit box acts on, read the stream alone.
 fn synthetic_keys(
     mut keys: ResMut<SyntheticKeys>,
     mut out: ResMut<Messages<KeyboardInput>>,
+    mut stream: Option<ResMut<Messages<WindowEvent>>>,
     windows: Query<Entity, With<PrimaryWindow>>,
 ) {
     if keys.queued.is_empty() && keys.down.is_empty() {
@@ -182,25 +213,25 @@ fn synthetic_keys(
         KeyCode::Escape => Key::Escape,
         _ => Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
     };
-    for key in std::mem::take(&mut keys.down) {
-        out.write(KeyboardInput {
+    let mut send = |key: KeyCode, state: bevy::input::ButtonState| {
+        let ev = KeyboardInput {
             key_code: key,
             logical_key: logical(key),
-            state: bevy::input::ButtonState::Released,
+            state,
             text: None,
             repeat: false,
             window,
-        });
+        };
+        if let Some(stream) = stream.as_deref_mut() {
+            stream.write(WindowEvent::KeyboardInput(ev.clone()));
+        }
+        out.write(ev);
+    };
+    for key in std::mem::take(&mut keys.down) {
+        send(key, bevy::input::ButtonState::Released);
     }
     for key in std::mem::take(&mut keys.queued) {
-        out.write(KeyboardInput {
-            key_code: key,
-            logical_key: logical(key),
-            state: bevy::input::ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window,
-        });
+        send(key, bevy::input::ButtonState::Pressed);
         keys.down.push(key);
     }
 }

@@ -43,6 +43,9 @@ jobs:
         run: cargo test -p inilla-core -p inilla-platform
       - name: Desktop build type-checks
         run: cargo check -p benilla-app --no-default-features
+      # The input seams meet upstream's readers here: a sync that moves them fails this, not a player.
+      - name: App-side iNilla tests
+        run: "cargo test -p benilla-app --no-default-features --lib inilla::"
       - name: iOS build type-checks (Linux cross, no SDK)
         run: |
           source ios/toolchain/linux-env.sh
