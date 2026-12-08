@@ -5,7 +5,7 @@
 //! Who owns a finger is decided when it lands: iNilla's own screens (egui) first, then the
 //! engine's order — a HUD element, a stock UI frame (asked of the FrameXML hit test), the stick
 //! zone, the world. On the glue screens (login, character select/create) every finger is a
-//! mouse: they are Bevy UI, not FrameXML, and hover-then-click is exactly what they need.
+//! mouse: they are the stock GlueXML, and hover-then-click is exactly what they need.
 
 use std::collections::HashSet;
 
@@ -184,7 +184,7 @@ fn process(
     let seam = crate::ui_script::seam_scale(win_h);
     let ui_hit = |p: [f32; 2]| -> bool {
         if !in_world {
-            // Glue screens are Bevy UI: every finger is a plain mouse there.
+            // The glue screens: every finger is a plain mouse there.
             return true;
         }
         let Some(s) = script.as_deref() else {

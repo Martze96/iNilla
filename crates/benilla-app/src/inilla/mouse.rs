@@ -3,7 +3,10 @@
 //! written for one. Operations are turned into the very messages winit's mouse would have produced
 //! (`CursorMoved`, `MouseButtonInput`, `MouseMotion`, `MouseWheel`) and the window's cursor
 //! position is set, all before Bevy's input systems run, so every reader in benilla sees an
-//! ordinary mouse.
+//! ordinary mouse. Each message but the motion goes out twice, as winit hands one over: typed, for
+//! Bevy's input state (`ButtonInput<MouseButton>`), and on the window's ordered stream
+//! (`WindowEvent`), the input records benilla dispatches — the stock interface's clicks, the wheel
+//! and the world click read that stream alone, so a press off it would hover and never click.
 //!
 //! **One frame between a move and a button.** benilla computes what is under the cursor (the UI
 //! hover, the world pick) from the cursor position, and a click acts on that answer. A move and a
@@ -17,7 +20,7 @@ use bevy::input::mouse::{MouseButtonInput, MouseMotion, MouseScrollUnit, MouseWh
 use bevy::input::ButtonState;
 use bevy::math::DVec2;
 use bevy::prelude::*;
-use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow};
+use bevy::window::{CursorLeft, CursorMoved, PrimaryWindow, WindowEvent};
 
 use inilla_core::touch::{MouseButton as KButton, MouseOp};
 
@@ -68,6 +71,7 @@ pub(crate) fn apply(
     mut wheel: MessageWriter<MouseWheel>,
     mut moved: MessageWriter<CursorMoved>,
     mut left_window: MessageWriter<CursorLeft>,
+    mut stream: MessageWriter<WindowEvent>,
 ) {
     let Ok((window_entity, mut window)) = windows.single_mut() else {
         return;
@@ -88,11 +92,13 @@ pub(crate) fn apply(
                         f64::from(p.x) * scale,
                         f64::from(p.y) * scale,
                     )));
-                    moved.write(CursorMoved {
+                    let ev = CursorMoved {
                         window: window_entity,
                         position: p,
                         delta,
-                    });
+                    };
+                    moved.write(ev.clone());
+                    stream.write(WindowEvent::CursorMoved(ev));
                     vm.pos = Some(p);
                     moved_this_frame = true;
                 }
@@ -108,7 +114,7 @@ pub(crate) fn apply(
                 };
                 if *held != down {
                     *held = down;
-                    buttons.write(MouseButtonInput {
+                    let ev = MouseButtonInput {
                         button: button(b),
                         state: if down {
                             ButtonState::Pressed
@@ -116,7 +122,9 @@ pub(crate) fn apply(
                             ButtonState::Released
                         },
                         window: window_entity,
-                    });
+                    };
+                    buttons.write(ev);
+                    stream.write(WindowEvent::MouseButtonInput(ev));
                     clicked_this_frame = true;
                 }
             }
@@ -129,12 +137,14 @@ pub(crate) fn apply(
                 });
             }
             MouseOp::Wheel(n) => {
-                wheel.write(MouseWheel {
+                let ev = MouseWheel {
                     unit: MouseScrollUnit::Line,
                     x: 0.0,
                     y: n,
                     window: window_entity,
-                });
+                };
+                wheel.write(ev);
+                stream.write(WindowEvent::MouseWheel(ev));
             }
             MouseOp::Leave => {
                 if vm.left || vm.right || clicked_this_frame {
@@ -153,13 +163,71 @@ pub(crate) fn apply(
                 }
                 if vm.pos.is_some() {
                     window.set_physical_cursor_position(None);
-                    left_window.write(CursorLeft {
+                    let ev = CursorLeft {
                         window: window_entity,
-                    });
+                    };
+                    left_window.write(ev.clone());
+                    stream.write(WindowEvent::CursorLeft(ev));
                     vm.pos = None;
                 }
             }
         }
         vm.queue.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bevy::window::CursorLeft;
+
+    use super::*;
+    use crate::ui_script::{collect_input_records, InputRecord, InputRecords, Record};
+
+    fn kind(r: &InputRecord) -> String {
+        match &r.record {
+            Record::Move => "move".into(),
+            Record::Button { button, state } => format!("{button:?} {state:?}"),
+            Record::Wheel { .. } => "wheel".into(),
+            Record::Key(k) => format!("{:?}", k.key_code),
+        }
+    }
+
+    /// A tap reaches benilla's input records, which the stock interface's clicks are dispatched
+    /// from: the move, the press and the release, a frame each and at the tap's point; then a wheel
+    /// notch. Upstream reads the window's stream alone, so a virtual mouse that only wrote the
+    /// typed messages hovered and never clicked (iNilla 0.4.0's dead realm wizard).
+    #[test]
+    fn a_tap_and_a_notch_reach_the_input_records() {
+        let mut world = World::new();
+        world.init_resource::<Messages<CursorMoved>>();
+        world.init_resource::<Messages<CursorLeft>>();
+        world.init_resource::<Messages<MouseButtonInput>>();
+        world.init_resource::<Messages<MouseMotion>>();
+        world.init_resource::<Messages<MouseWheel>>();
+        world.init_resource::<Messages<WindowEvent>>();
+        world.init_resource::<ButtonInput<KeyCode>>();
+        world.init_resource::<InputRecords>();
+        world.spawn((Window::default(), PrimaryWindow));
+        world.init_resource::<VirtualMouse>();
+        let apply = world.register_system(apply);
+        let collect = world.register_system(collect_input_records);
+
+        let at = Some(Vec2::new(40.0, 30.0));
+        for (op, want) in [
+            (MouseOp::MoveTo([40.0, 30.0]), "move"),
+            (MouseOp::Down(KButton::Left), "Left Pressed"),
+            (MouseOp::Up(KButton::Left), "Left Released"),
+            (MouseOp::Wheel(1.0), "wheel"),
+        ] {
+            world.resource_mut::<VirtualMouse>().push(op);
+            world.run_system(apply).expect("the virtual mouse applies");
+            world.run_system(collect).expect("the records collect");
+            let got: Vec<(String, Option<Vec2>)> = world
+                .resource::<InputRecords>()
+                .iter()
+                .map(|r| (kind(r), r.at))
+                .collect();
+            assert_eq!(got, vec![(want.to_string(), at)], "the frame of {want}");
+        }
     }
 }
